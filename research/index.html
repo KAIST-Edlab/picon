@@ -42,7 +42,7 @@ description: "PICon — abstract, method, evaluated targets, and results"
   <h2>Method</h2>
 
   <figure>
-    <img src="{{ '/asset/fig_methods.svg' | relative_url }}" alt="PICon Framework Overview">
+    <img src="{{ '/asset/PICon_main_v2.svg' | relative_url }}" alt="PICon Framework Overview">
     <figcaption>PICon operates in two phases &mdash; Interrogation and Evaluation.</figcaption>
   </figure>
 
@@ -208,7 +208,7 @@ description: "PICon — abstract, method, evaluated targets, and results"
 
   <!-- ===== Evaluated Targets ===== -->
   <h2>Evaluated Targets</h2>
-  <p>PICon evaluates seven groups of persona agents spanning different architectures:</p>
+  <p>PICon evaluates nine groups of persona agents spanning different architectures:</p>
 
   <table>
     <thead>
@@ -226,6 +226,8 @@ description: "PICon — abstract, method, evaluated targets, and results"
       <tr><td>DeepPersona</td><td>Research</td><td>Prompting</td></tr>
       <tr><td>Li et al. (2025)</td><td>Research</td><td>Prompting</td></tr>
       <tr><td>Human Simulacra</td><td>Research</td><td>RAG-based</td></tr>
+      <tr><td>Nemotron</td><td>Research</td><td>Prompting</td></tr>
+      <tr><td>Anthology</td><td>Research</td><td>Prompting</td></tr>
     </tbody>
   </table>
 
@@ -244,16 +246,10 @@ description: "PICon — abstract, method, evaluated targets, and results"
     (prompting or RAG), while the two lowest-scoring groups are both fine-tuned models.
   </p>
 
-  <div class="figure-row" style="align-items: center;">
-    <figure style="flex: 7; min-width: 0;">
-      <img src="{{ '/asset/fig_main.svg' | relative_url }}" alt="Radar charts showing IC, EC, RC per group">
-      <figcaption>(a) Radar charts: mean IC, EC, RC for each group (dashed = std dev).</figcaption>
-    </figure>
-    <figure style="flex: 3; min-width: 0;">
-      <img src="{{ '/asset/fig_main_bar_area.svg' | relative_url }}" alt="Normalized area bar chart">
-      <figcaption>(b) Normalized triangle areas as aggregate scores.</figcaption>
-    </figure>
-  </div>
+  <figure>
+    <img src="{{ '/asset/fig_main_rebut.svg' | relative_url }}" alt="Radar charts of IC, EC, RC per group and normalized area bar chart">
+    <figcaption>Radar charts of mean IC, EC, RC for each group (dashed = std dev), and normalized triangle areas as aggregate scores.</figcaption>
+  </figure>
 
   <h3>Internal Consistency</h3>
 
