@@ -1,6 +1,7 @@
 import asyncio
 import argparse
-from aiohttp import web, ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError
+from aiohttp import (web, ClientSession, ClientTimeout, TCPConnector, WSMsgType, WSServerHandshakeError,
+                     ServerDisconnectedError, ClientOSError)
 
 
 
@@ -12,6 +13,21 @@ parser.add_argument('--backend_url', type=str, required=True, help='Real backend
 args = parser.parse_args()
 
 BACKEND_URL = args.backend_url.rstrip('/')
+
+# Idle upstream connections are dropped after this many seconds. It must stay
+# below the backend's keep-alive (uvicorn --timeout-keep-alive 75): reusing a
+# connection the backend has already closed sends the request into a dead
+# socket, which surfaced in the browser as "Failed to fetch" or a request that
+# hung until the page gave up.
+UPSTREAM_KEEPALIVE = 10
+# Per-request read timeout for plain HTTP (WebSockets are not affected). Long
+# enough for the longest backend hold (an old page's /api/respond, up to 10 min).
+HTTP_READ_TIMEOUT = ClientTimeout(total=None, connect=10, sock_read=660)
+# Requests that are safe to send again when the upstream connection turns out
+# to be dead before any response arrived. /api/respond is deduped by the
+# backend on its `turn` field.
+RETRY_METHODS = {'GET', 'HEAD', 'OPTIONS'}
+RETRY_PATHS = {'/api/respond'}
 
 # Hop-by-hop headers must not be forwarded
 HOP_BY_HOP = {
@@ -75,6 +91,19 @@ async def proxy_websocket(request: web.Request) -> web.WebSocketResponse:
 
 
 
+def gateway_error(request: web.Request, text: str) -> web.Response:
+    # Carry CORS headers on the proxy's own errors: without them the browser
+    # hides the status and reports "Failed to fetch", and the page cannot tell
+    # a retryable 502 from a network failure.
+    headers = {'Vary': 'Origin'}
+    origin = request.headers.get('Origin')
+    if origin:
+        headers['Access-Control-Allow-Origin'] = origin
+        headers['Access-Control-Allow-Credentials'] = 'true'
+    return web.Response(status=502, text=text, headers=headers)
+
+
+
 async def proxy_handler(request: web.Request) -> web.StreamResponse:
     if request.headers.get('Upgrade', '').lower() == 'websocket':
         return await proxy_websocket(request)
@@ -82,28 +111,46 @@ async def proxy_handler(request: web.Request) -> web.StreamResponse:
     session: ClientSession = request.app['session']
     target = BACKEND_URL + request.path_qs
     body = await request.read()
+    can_retry = request.method in RETRY_METHODS or request.path in RETRY_PATHS
 
-    try:
-        async with session.request(
-            request.method, target, headers=build_headers(request), data=body or None, allow_redirects=False
-        ) as backend_res:
-            headers = {k: v for k, v in backend_res.headers.items() if k.lower() not in HOP_BY_HOP}
-            response = web.StreamResponse(status=backend_res.status, headers=headers)
-            await response.prepare(request)
-            async for chunk in backend_res.content.iter_chunked(8192):
-                await response.write(chunk)
-            await response.write_eof()
-            return response
-    except web.HTTPException:
-        raise
-    except Exception as e:
-        raise web.HTTPBadGateway(text=f'Backend request failed: {e}')
+    for attempt in (1, 2):
+        response = None
+        try:
+            async with session.request(
+                request.method, target, headers=build_headers(request), data=body or None,
+                allow_redirects=False, timeout=HTTP_READ_TIMEOUT,
+            ) as backend_res:
+                headers = {k: v for k, v in backend_res.headers.items() if k.lower() not in HOP_BY_HOP}
+                response = web.StreamResponse(status=backend_res.status, headers=headers)
+                await response.prepare(request)
+                async for chunk in backend_res.content.iter_chunked(8192):
+                    await response.write(chunk)
+                await response.write_eof()
+                return response
+        except web.HTTPException:
+            raise
+        except (ServerDisconnectedError, ClientOSError) as e:
+            # Dead pooled connection: retry once on a fresh one, but only if
+            # nothing has been sent to the browser yet.
+            if attempt == 1 and can_retry and response is None:
+                continue
+            if response is not None:
+                raise
+            return gateway_error(request, f'Backend request failed: {e}')
+        except Exception as e:
+            if response is not None:
+                raise
+            return gateway_error(request, f'Backend request failed: {e}')
 
 
 
 async def on_startup(app: web.Application):
     # No total timeout: simulations over WebSocket can run for a long time
-    app['session'] = ClientSession(timeout=ClientTimeout(total=None, connect=10), auto_decompress=False)
+    app['session'] = ClientSession(
+        connector=TCPConnector(keepalive_timeout=UPSTREAM_KEEPALIVE),
+        timeout=ClientTimeout(total=None, connect=10),
+        auto_decompress=False,
+    )
 
 
 

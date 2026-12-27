@@ -233,6 +233,15 @@ EXPERIENCE_HARD_TIMEOUT = int(os.getenv("EXPERIENCE_HARD_TIMEOUT", "21600"))  # 
 # is raised to match (see run_kwargs["completion_kwargs"]). The bridge never
 # fabricates an answer: a timeout ends the interview instead of silently
 # recording "I'd rather not answer that." for a question the person never saw.
+# How long /api/start holds the request waiting for the first question before
+# telling the browser to poll /api/experience/status instead. Must stay below
+# the frontend's 60s request deadline.
+FIRST_QUESTION_WAIT = int(os.getenv("FIRST_QUESTION_WAIT", "40"))
+# How long one /api/respond request is held waiting for picon's next question
+# before returning {"pending": true}. Same constraint as above.
+RESPOND_HOLD = int(os.getenv("RESPOND_HOLD", "40"))
+# How long a finished session's results stay readable after the first read.
+RESULTS_KEEP = int(os.getenv("RESULTS_KEEP", "1800"))
 HUMAN_ANSWER_TIMEOUT = int(os.getenv("HUMAN_ANSWER_TIMEOUT", str(EXPERIENCE_HARD_TIMEOUT)))
 # Manual interrogator (human asks the questions in Agent Test Mode): how long the
 # picon subprocess blocks inside questioner.act() waiting for the human's next
@@ -319,15 +328,28 @@ def _release_key(idx: int):
 # The repeat phase (10 more turns) runs on top of max_turns automatically.
 
 
-def _normalize_turns(n: int) -> int:
-    """Snap a requested turn count to the two supported protocols.
+SUPPORTED_TURNS = (15, 30, 50)
+DEFAULT_TURNS = 30
 
-    15 = one generated seed question + interrogation.
+
+def _uses_seed_question(picon_turns: int) -> bool:
+    """15 and 30 open with one generated seed question; 50 keeps the 10 WVS questions."""
+    return picon_turns < 50
+
+
+def _normalize_turns(n: int) -> int:
+    """Snap a requested turn count to the three supported protocols.
+
+    15 (quick) and 30 (default) = one generated seed question + interrogation.
     50 = the original protocol (picon's bundled 10 WVS questions).
-    Stale cached frontends may still send 30 or 75; snap them to the
-    nearest supported protocol instead of running an undefined hybrid.
+    Anything else (e.g. 75 from a stale cached frontend) snaps to the nearest
+    supported protocol instead of running an undefined hybrid.
     """
-    return 15 if n < 50 else 50
+    if n <= 15:
+        return 15
+    if n < 50:
+        return 30
+    return 50
 
 # ---------------------------------------------------------------------------
 # Usage / Budget tracking  (SQLite-backed, survives restarts)
@@ -442,6 +464,18 @@ def _picon_worker(result_queue: multiprocessing.Queue, run_kwargs: dict, openai_
     _EnvPhases.finalize = _finalize_with_phase
     _EnvPhases.evaluate = _evaluate_with_phase
 
+    # The interview guideline (first message) ships inside picon-eval and still
+    # describes the old 15/50 options. picon.run() never passes
+    # instruction_path, so default it to this repo's copy.
+    _orig_env_init = _EnvPhases.__init__
+
+    def _env_init_with_instruction(self, *a, **kw):
+        if not kw.get("instruction_path") and os.path.exists(INTERVIEW_INSTRUCTION_PATH):
+            kw["instruction_path"] = INTERVIEW_INSTRUCTION_PATH
+        return _orig_env_init(self, *a, **kw)
+
+    _EnvPhases.__init__ = _env_init_with_instruction
+
     # Questioner prompt variant (human study pages). picon.run() hardcodes
     # get_prompt_path("questioner.txt") for the questioner, so swap the path at
     # the get_agent boundary, the same hook the manual interrogator uses below.
@@ -503,8 +537,8 @@ def _picon_worker(result_queue: multiprocessing.Queue, run_kwargs: dict, openai_
 
         # Manual runs skip the predefined get-to-know phase entirely: the human
         # interrogates from turn 1. The retest still needs originals to repeat,
-        # so finalize() re-asks the human's first questions (1 on <=15-turn
-        # runs, 10 on longer ones) after relabeling those turns as get_to_know,
+        # so finalize() re-asks the human's first questions (1 on 15/30-turn
+        # runs, 10 on 50-turn ones) after relabeling those turns as get_to_know,
         # which is exactly the shape the evaluator's intra-session pairing
         # (zip(get_to_knows, repeats) + substring assert) expects.
         from picon.env.interrogation_env import InterrogationEnv as _Env
@@ -523,7 +557,7 @@ def _picon_worker(result_queue: multiprocessing.Queue, run_kwargs: dict, openai_
                 self.active_questions = saved_questions
 
         def _manual_finalize(self):
-            n_repeat = 1 if self.max_turns <= 15 else 10
+            n_repeat = 1 if _uses_seed_question(self.max_turns) else 10
             firsts = [t for t in self.state.history if t.type == "main_interrogation"][:n_repeat]
             for t in firsts:
                 t.type = "get_to_know"
@@ -536,15 +570,15 @@ def _picon_worker(result_queue: multiprocessing.Queue, run_kwargs: dict, openai_
         _Env.reset = _manual_reset
         _Env.finalize = _manual_finalize
 
-    # 15-turn runs open with one generated seed question instead of the static
-    # WVS bank; 50-turn runs keep the original protocol (10 WVS questions), so
+    # 15- and 30-turn runs open with one generated seed question instead of the
+    # static WVS bank; 50-turn runs keep the original protocol (10 WVS questions), so
     # generation is skipped entirely there. See _generate_seed_question above
     # for why this is a rebinding rather than an argument. If generation fails
     # we leave run_kwargs untouched, so picon falls back to its bundled
     # 10-question bank and the interview still runs. Manual-interrogator runs
     # have no get-to-know phase at all (see _manual_reset above), so seed
     # generation would be wasted money there.
-    if run_kwargs.get("num_turns") == 15 and manual_queue is None:
+    if _uses_seed_question(run_kwargs.get("num_turns", 50)) and manual_queue is None:
         try:
             _seed_dir = run_kwargs.get("output_dir") or "/tmp/picon_results"
             _seed_path, _seed_q = _generate_seed_question(_seed_dir)
@@ -654,6 +688,7 @@ def _cancel_job_over_budget(job_id: str, scope: str, total: float, limit: float)
 # /demo/privacy-preserving/). Files live next to this module in api/prompts/.
 # A normal Experience run (no variant) keeps picon's bundled questioner.txt.
 _PROMPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
+INTERVIEW_INSTRUCTION_PATH = os.path.join(_PROMPTS_DIR, "interview_instruct.txt")
 QUESTIONER_VARIANTS = {
     "neutral": os.path.join(_PROMPTS_DIR, "neutral_questioner.txt"),
     "privacy_preserving": os.path.join(_PROMPTS_DIR, "privacy_preserving_questioner.txt"),
@@ -889,7 +924,7 @@ agent_jobs: Dict[str, dict] = {}
 
 class ExperienceStartRequest(BaseModel):
     name: str
-    num_turns: int = 50
+    num_turns: int = DEFAULT_TURNS
     # One of QUESTIONER_VARIANTS (human study pages); None = default questioner.
     questioner_variant: Optional[str] = None
 
@@ -901,6 +936,9 @@ class ExperienceRespondRequest(BaseModel):
     # had acknowledged). Lets the browser retry a failed POST without the
     # same answer being delivered to picon twice. Older pages omit it.
     turn: Optional[int] = None
+    # Sent by pages that understand {"pending": true}; older cached pages keep
+    # the old behaviour (request held until the next question, up to 10 min).
+    accept_pending: bool = False
 
 
 class AgentStartRequest(BaseModel):
@@ -912,7 +950,7 @@ class AgentStartRequest(BaseModel):
     api_version: Optional[str] = None  # for Azure-style providers
     extra_env: Optional[dict] = None   # arbitrary env vars for litellm (e.g. AWS_*, AZURE_*)
     persona: Optional[str] = None
-    num_turns: int = 50
+    num_turns: int = DEFAULT_TURNS
     num_sessions: int = 2
     interrogator: str = "picon"  # "picon" (automated) or "manual" (human asks)
 
@@ -1120,19 +1158,31 @@ async def experience_start(req: ExperienceStartRequest, request: Request):
     # stays snappy. Otherwise return immediately with queued status.
     sem = _get_semaphore()
     if sem._value > 0:
-        # Slot likely available — wait for the first question
+        # Slot likely available: wait briefly for the first question. Seed
+        # generation plus picon start-up can take longer than this (e.g. when
+        # Azure rate-limits and litellm backs off), so on timeout hand the
+        # session to the status poll instead of failing: the browser's own
+        # request deadline is 60s, and an error here used to orphan a session
+        # that was still starting fine.
         try:
             first_q = await asyncio.to_thread(
-                session["question_queue"].get, timeout=60
+                session["question_queue"].get, timeout=FIRST_QUESTION_WAIT
             )
         except queue.Empty:
-            error = session.get("error") or "Timeout waiting for first question"
-            raise HTTPException(status_code=500, detail=error)
+            if session["status"] == "error":
+                raise HTTPException(status_code=500, detail=session.get("error") or "Interview failed to start")
+            return {
+                "session_id": session_id,
+                "status": "starting",
+                "first_question": None,
+                "progress": session["progress"],
+            }
 
         if first_q.get("question") == "__COMPLETE__":
             error = session.get("error") or "Interview failed to start"
             raise HTTPException(status_code=500, detail=error)
 
+        session["first_question_delivered"] = True
         return {
             "session_id": session_id,
             "status": "running",
@@ -1197,14 +1247,18 @@ async def experience_status(session_id: str):
         "first_question": None,
     }
 
-    # If it transitioned to running, try to grab the first question
-    if session["status"] == "running":
+    # If it transitioned to running, try to grab the first question. Only
+    # until it has been delivered once: the page keeps calling this endpoint as
+    # a heartbeat for the whole interview, and popping the queue then would
+    # steal the next question from the pending /api/respond.
+    if session["status"] == "running" and not session.get("first_question_delivered"):
         try:
             first_q = session["question_queue"].get_nowait()
             if first_q.get("question") in ("__COMPLETE__", "__EVAL__"):
-                resp["status"] = session["status"]
+                session["question_queue"].put(first_q)
                 resp["error"] = session.get("error") or "Interview failed to start"
             else:
+                session["first_question_delivered"] = True
                 resp["first_question"] = first_q["question"]
         except queue.Empty:
             pass  # not ready yet, keep polling
@@ -1256,8 +1310,13 @@ async def experience_respond(req: ExperienceRespondRequest):
     # bridge for every question) rather than only from question_queue: a queue
     # entry can be consumed by an earlier /api/respond whose response never
     # reached the browser (tunnel hiccup), and the retry must still get it.
+    # The request is held at most RESPOND_HOLD seconds. If picon is still
+    # working, the browser gets {"pending": true} and re-sends the same answer
+    # (same `turn`, deduped above), which lands back in this loop. Keeping each
+    # request short lets the browser notice a request the tunnel dropped within
+    # its 60s deadline instead of after minutes of silence.
     next_q = None
-    deadline = time.time() + 600  # 10 min total patience
+    deadline = time.time() + (RESPOND_HOLD if req.accept_pending else 600)
     while time.time() < deadline:
         if session.get("eval_started_at") is not None or session["status"] in ("complete", "error", "cancelled"):
             return {
@@ -1284,13 +1343,21 @@ async def experience_respond(req: ExperienceRespondRequest):
             break
         await asyncio.sleep(0.5)
 
-    if next_q is None:
-        # Timed out after full deadline — something is stuck
+    if next_q is None and not req.accept_pending:
+        # Old page, full 10 min elapsed: something is stuck.
         return {
             "next_question": None,
             "is_complete": True,
             "progress": session["progress"],
             "error": "Timed out waiting for next question",
+        }
+    if next_q is None:
+        # picon has not produced the next question yet; the browser re-polls.
+        return {
+            "next_question": None,
+            "is_complete": False,
+            "pending": True,
+            "progress": session["progress"],
         }
 
     # Check if it's a completion signal (interview over, or evaluator started)
@@ -1309,14 +1376,14 @@ async def experience_respond(req: ExperienceRespondRequest):
     # Update phase. Turn count alone cannot decide the phase: confirmation
     # questions are interleaved into the main interrogation, so the human can
     # be past picon_turns questions while picon is still mid-interrogation.
-    # - Predefined: one generated seed question on 15-turn runs, the original
+    # - Predefined: one generated seed question on 15/30-turn runs, the original
     #   10 WVS questions on 50-turn runs (they always come first, in order).
     # - Repeat (retest): picon's finalize() always prefixes the retest with
     #   "Just to clarify, " and can only start once picon's internal turn
     #   counter reaches picon_turns, so require both signals.
     # - Everything else is the main interrogation.
     picon_turns = session.get("picon_turns", 30)
-    num_predefined = 1 if picon_turns == 15 else 10
+    num_predefined = 1 if _uses_seed_question(picon_turns) else 10
     if turn < num_predefined:
         session["progress"]["phase"] = "predefined"
     elif turn >= picon_turns and next_q["question"].startswith("Just to clarify"):
@@ -1338,10 +1405,16 @@ async def experience_results(session_id: str):
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
+    # Results are served repeatedly for RESULTS_KEEP seconds, not popped on the
+    # first read: a poll can reach the server late through the tunnel after
+    # the browser has given up on it, and popping then left the page polling
+    # into 404s with the scores lost.
+    if session["status"] in ("complete", "error", "cancelled") and not session.get("_cleanup_scheduled"):
+        session["_cleanup_scheduled"] = True
+        asyncio.get_running_loop().call_later(RESULTS_KEEP, sessions.pop, session_id, None)
+
     if session["status"] == "complete" and session.get("result"):
         result = session.get("result", {})
-        # Cleanup
-        sessions.pop(session_id, None)
         return {
             "session_id": session_id,
             "status": "complete",
@@ -1350,7 +1423,6 @@ async def experience_results(session_id: str):
 
     if session["status"] in ("error", "cancelled"):
         error = session.get("error", "Unknown error")
-        sessions.pop(session_id, None)
         return {
             "session_id": session_id,
             "status": "error",

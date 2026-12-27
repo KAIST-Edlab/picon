@@ -35,10 +35,10 @@ if [ "$MODE" = "--foreground" ]; then
     exec > >(tee -a "$LOG_FILE") 2>&1
     echo "Backend starting in foreground... ($HOST:$PORT, log: $LOG_FILE)"
     export PYTHONUNBUFFERED=1
-    exec uvicorn main:app --host "$HOST" --port "$PORT"
+    exec uvicorn main:app --host "$HOST" --port "$PORT" --timeout-keep-alive 75
 fi
 
-nohup uvicorn main:app --host "$HOST" --port "$PORT" > "$LOG_FILE" 2>&1 &
+nohup uvicorn main:app --host "$HOST" --port "$PORT" --timeout-keep-alive 75 > "$LOG_FILE" 2>&1 &
 PID=$!
 sleep 3
 if ! kill -0 "$PID" 2>/dev/null; then

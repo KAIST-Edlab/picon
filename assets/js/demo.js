@@ -324,9 +324,12 @@
       expSessionId = data.session_id;
       setProgress(expProgress, data.progress);
 
-      if (data.status === 'queued') {
-        // Server is at capacity — poll until a slot opens
-        var queueMsg = addMessage(expMessages, 'info', 'Server is busy. You are in the queue — please wait...');
+      if (data.status === 'queued' || data.status === 'starting') {
+        // queued: server is at capacity, poll until a slot opens.
+        // starting: the first question is still being prepared, poll for it.
+        var queueMsg = addMessage(expMessages, 'info', data.status === 'queued'
+          ? 'Server is busy. You are in the queue — please wait...'
+          : 'Preparing your first question — please wait...');
         var firstQuestion = await pollExperienceQueue(expSessionId, expMessages, queueMsg);
         if (!firstQuestion) {
           addMessage(expMessages, 'info', 'Failed to start interview. Please try again later.');
@@ -396,11 +399,12 @@
         var res = await apiFetch('/api/respond', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          timeoutMs: 150000, // picon usually answers within a minute; a retry is safe (server dedupes on turn)
+          timeoutMs: 60000, // the server holds this at most 40s, then answers {pending: true}
           body: JSON.stringify({
             session_id: expSessionId,
             response: text,
             turn: turn,
+            accept_pending: true,
           })
         });
         if (res.status >= 500 || res.status === 429) throw new Error('HTTP ' + res.status);
@@ -424,12 +428,22 @@
     var typing = showTyping(expMessages);
 
     try {
-      var res = await postExperienceAnswer(text, expAnswersSent);
+      // The server answers {pending: true} while picon is still preparing the
+      // next question; re-send the same answer (same turn, so the server does
+      // not deliver it twice) until the question arrives. 30 min cap.
+      var res, data;
+      var pendingSince = Date.now();
+      while (true) {
+        res = await postExperienceAnswer(text, expAnswersSent);
+        if (!res.ok) break;
+        data = await res.json();
+        if (!data.pending) break;
+        if (Date.now() - pendingSince > 30 * 60 * 1000) throw new Error('The interviewer is not responding. Please contact the study team.');
+      }
 
       typing.remove();
       if (!res.ok) throw new Error('Error: ' + res.status);
       expAnswersSent += 1;
-      var data = await res.json();
 
       setProgress(expProgress, data.progress);
 
