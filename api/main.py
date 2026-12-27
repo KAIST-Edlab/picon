@@ -11,6 +11,7 @@ Agent Test Mode simply calls picon.run() with the user's external API endpoint.
 """
 
 import asyncio
+import datetime
 import glob
 import json
 import tempfile
@@ -697,6 +698,13 @@ QUESTIONER_VARIANTS = {
 # here as one JSON per session: transcript, scores, and picon's raw result.
 # Empty = archiving off (the Download Eval button still works).
 HUMAN_STUDY_DIR = os.getenv("HUMAN_STUDY_DIR", "")
+# Successful non-study runs (plain Experience + both Agent Test modes) are kept
+# as {DEMO_ARCHIVE_DIR}/{experience|agent_test}/{YYYYmmdd}/{YYYYmmdd_HHMMSS}_{name}_{id}.json
+# (KST). Defaults to a "demo" folder next to HUMAN_STUDY_DIR.
+DEMO_ARCHIVE_DIR = os.getenv("DEMO_ARCHIVE_DIR") or (
+    os.path.join(os.path.dirname(HUMAN_STUDY_DIR.rstrip("/")), "demo") if HUMAN_STUDY_DIR else ""
+)
+_KST = datetime.timezone(datetime.timedelta(hours=9))
 
 PICON_AGENT_MODELS = {
     "questioner_model": _gateway_model(os.getenv("PICON_QUESTIONER_MODEL", "gpt-5")),
@@ -1629,6 +1637,28 @@ async def _run_experience_session(
                 await asyncio.to_thread(_archive_study_session, session_id, session)
             except Exception:
                 logger.exception("Study archive failed for %s", session_id)
+        elif session.get("status") == "complete":
+            # Plain Experience page: keep successful runs only.
+            result = session.get("picon_result")
+            try:
+                await asyncio.to_thread(_archive_demo_run, "experience", session_id,
+                                        session.get("name"), session.get("started_at"), {
+                    "session_id": session_id,
+                    "name": session.get("name"),
+                    "num_turns_requested": session.get("num_turns_requested"),
+                    "picon_turns": session.get("picon_turns"),
+                    "started_at_iso": datetime.datetime.fromtimestamp(
+                        session.get("started_at") or time.time(), _KST).isoformat(),
+                    "finished_at_iso": datetime.datetime.now(_KST).isoformat(),
+                    "models": PICON_AGENT_MODELS,
+                    "scores": session.get("result"),
+                    "transcript": session.get("transcript", []),
+                    "eval_scores": getattr(result, "eval_scores", None),
+                    "summary": getattr(result, "summary", None),
+                    "raw_results": getattr(result, "raw_results", None),
+                })
+            except Exception:
+                logger.exception("Demo archive failed for experience %s", session_id)
 
 
 def _archive_study_session(session_id: str, session: dict) -> Optional[str]:
@@ -1677,6 +1707,33 @@ def _archive_study_session(session_id: str, session: dict) -> Optional[str]:
     return path
 
 
+def _archive_demo_run(kind: str, run_id: str, name: Optional[str], started_at: Optional[float],
+                      record: dict, secrets: tuple = ()) -> Optional[str]:
+    """Write one successful demo run to DEMO_ARCHIVE_DIR/{kind}/{YYYYmmdd}/.
+
+    kind is "experience" or "agent_test". Any string in `secrets` (the user's
+    own API key) is masked wherever it appears in the serialized record.
+    """
+    if not DEMO_ARCHIVE_DIR:
+        return None
+    t = datetime.datetime.fromtimestamp(started_at or time.time(), _KST)
+    # \w keeps Korean names readable (the study archive's ASCII-only rule turns them into "anon").
+    safe_name = re.sub(r"[^\w-]+", "_", (name or "anon")).strip("_")[:40] or "anon"
+    out_dir = os.path.join(DEMO_ARCHIVE_DIR, kind, t.strftime("%Y%m%d"))
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"{t.strftime('%Y%m%d_%H%M%S')}_{safe_name}_{run_id}.json")
+    text = json.dumps(record, ensure_ascii=False, indent=2, default=str)
+    for s in secrets:
+        if s and len(s) >= 8:
+            text = text.replace(s, "***")
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp_path, path)
+    logger.info("Demo %s run %s archived to %s", kind, run_id, path)
+    return path
+
+
 # ===========================================================================
 # Agent Test Mode — background picon.run() with external endpoint
 # ===========================================================================
@@ -1692,6 +1749,11 @@ async def agent_start(req: AgentStartRequest, request: Request):
         # Manual runs have no get-to-know phase; a second session would replay
         # nothing and inter-session stability is undefined for them anyway.
         req.num_sessions = 1
+    if req.api_base:
+        # litellm appends /chat/completions itself. endpoint_guide.md tells users to
+        # paste the full ".../v1/chat/completions" URL, which would otherwise be
+        # called as ".../v1/chat/completions/chat/completions" and 404.
+        req.api_base = re.sub(r"/chat/completions/?$", "", req.api_base.strip()).rstrip("/") or None
     if req.mode == "external" and not req.api_base:
         raise HTTPException(status_code=400, detail="API endpoint is required for external agent mode")
     if req.mode == "quick":
@@ -2069,6 +2131,7 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
                     }
                     job["status"] = "complete"
                     job["is_complete"] = True
+                    job["_picon_result"] = result  # for the demo archive; popped below
                     # Result is kept private to the session. The frontend stores
                     # completed runs in per-browser localStorage so the user sees
                     # their own history without anyone else's. Public leaderboard
@@ -2127,6 +2190,35 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
         "error": job.get("error"),
         "cost_usd": round(job_costs.get(job_id, 0.0), 5),
     })
+
+    picon_result = job.pop("_picon_result", None)
+    if job["status"] == "complete" and picon_result is not None:
+        # Successful Agent Test runs only. Never store the user's key or extra_env.
+        api_base = (req.api_base or "").split("?", 1)[0] or None
+        try:
+            await asyncio.to_thread(_archive_demo_run, "agent_test", job_id, req.name,
+                                    job.get("started_at"), {
+                "session_id": job_id,
+                "name": req.name,
+                "mode": req.mode,
+                "model": req.model,
+                "api_base": api_base,
+                "persona": req.persona if req.mode == "quick" else None,
+                "interrogator": req.interrogator,
+                "num_turns_requested": req.num_turns,
+                "num_sessions": req.num_sessions,
+                "started_at_iso": datetime.datetime.fromtimestamp(
+                    job.get("started_at") or time.time(), _KST).isoformat(),
+                "finished_at_iso": datetime.datetime.now(_KST).isoformat(),
+                "models": PICON_AGENT_MODELS,
+                "scores": job.get("result"),
+                "cost_usd": round(job_costs.get(job_id, 0.0), 5),
+                "eval_scores": getattr(picon_result, "eval_scores", None),
+                "summary": getattr(picon_result, "summary", None),
+                "raw_results": getattr(picon_result, "raw_results", None),
+            }, secrets=(req.api_key or "",))
+        except Exception:
+            logger.exception("Demo archive failed for agent job %s", job_id)
 
 
 # ===========================================================================
