@@ -5,8 +5,8 @@ Thank you for contributing to our project! 🤗
 
 Experience the interrogation yourself. You play as a persona being interrogated by PICon's multi-turn questioning system. Answer as yourself — PICon will probe your responses with logically chained follow-ups and verify factual claims in real time. At the end, you'll see your consistency scores across all three dimensions.
 
-- A standard run is 30 turns (default), opening with one generated seed question.
-- The Quick option (15 turns) is shorter and also opens with one generated seed question.
+- A standard run is 30 turns (default), opening with one demographic question picked at random from the ten predefined ones.
+- The Quick option (15 turns) is shorter and also opens with one randomly picked demographic question.
 - The 50-turn option runs the original protocol: ten predefined demographic questions followed by the full interrogation, at a considerably higher time cost.
 - After all questions are done, evaluation may take an additional few minutes.
 

@@ -44,7 +44,7 @@ logger = logging.getLogger("picon-api")
 # LLM gateway (Letsur, OpenAI-compatible)
 # ---------------------------------------------------------------------------
 # When LETSUR_API_KEY is set, every server-side LLM call (questioner, extractor,
-# web search, evaluator, seed question) goes through the gateway with that one
+# web search, evaluator) goes through the gateway with that one
 # key instead of first-party OpenAI / Gemini keys. picon's agents call
 # litellm.completion(model=...) and rely on the environment for credentials, so
 # the switch is done by pointing litellm's "openai" provider at the gateway:
@@ -334,14 +334,14 @@ DEFAULT_TURNS = 30
 
 
 def _uses_seed_question(picon_turns: int) -> bool:
-    """15 and 30 open with one generated seed question; 50 keeps the 10 WVS questions."""
+    """15 and 30 open with one random get-to-know question (of the 10 WVS); 50 keeps the 10 WVS questions."""
     return picon_turns < 50
 
 
 def _normalize_turns(n: int) -> int:
     """Snap a requested turn count to the three supported protocols.
 
-    15 (quick) and 30 (default) = one generated seed question + interrogation.
+    15 (quick) and 30 (default) = one random get-to-know question + interrogation.
     50 = the original protocol (picon's bundled 10 WVS questions).
     Anything else (e.g. 75 from a stale cached frontend) snaps to the nearest
     supported protocol instead of running an undefined hybrid.
@@ -417,7 +417,7 @@ def _picon_worker(result_queue: multiprocessing.Queue, run_kwargs: dict, openai_
     # user-supplied OPENAI_API_KEY cannot redirect the server's calls.
     _apply_llm_gateway_env()
     _apply_vertex_env()
-    _register_gateway_model_costs(list(PICON_AGENT_MODELS.values()) + [SEED_QUESTION_MODEL])
+    _register_gateway_model_costs(list(PICON_AGENT_MODELS.values()))
     # Server-owned Azure creds for picon's evaluator (modified monitoring required
     # since Experience mode collects human data). Stored under PICON_AZURE_* on
     # Railway to avoid collision with any user-supplied AZURE_* and mapped to the
@@ -571,29 +571,15 @@ def _picon_worker(result_queue: multiprocessing.Queue, run_kwargs: dict, openai_
         _Env.reset = _manual_reset
         _Env.finalize = _manual_finalize
 
-    # 15- and 30-turn runs open with one generated seed question instead of the
-    # static WVS bank; 50-turn runs keep the original protocol (10 WVS questions), so
-    # generation is skipped entirely there. See _generate_seed_question above
-    # for why this is a rebinding rather than an argument. If generation fails
-    # we leave run_kwargs untouched, so picon falls back to its bundled
-    # 10-question bank and the interview still runs. Manual-interrogator runs
-    # have no get-to-know phase at all (see _manual_reset above), so seed
-    # generation would be wasted money there.
+    # 15- and 30-turn runs open with ONE get-to-know question drawn at random from
+    # picon's bundled 10-question WVS bank; 50-turn runs keep the original
+    # protocol (all 10). picon picks the question with random.Random(question_seed)
+    # (default 42, i.e. always the same one), so pass a fresh seed per run.
+    # Manual-interrogator runs have no get-to-know phase (see _manual_reset above).
     if _uses_seed_question(run_kwargs.get("num_turns", 50)) and manual_queue is None:
-        try:
-            _seed_dir = run_kwargs.get("output_dir") or "/tmp/picon_results"
-            _seed_path, _seed_q = _generate_seed_question(_seed_dir)
-            import picon.api
-            import picon.config
-            picon.api.get_question_path = lambda: _seed_path
-            picon.config.get_question_path = lambda: _seed_path
-            run_kwargs = {**run_kwargs, "num_get_to_know_q": 1}
-            result_queue.put(("log", f"Seed question: {_seed_q}"))
-        except Exception as _seed_err:
-            result_queue.put((
-                "log",
-                f"Seed-question generation failed ({_seed_err}); falling back to the WVS bank.",
-            ))
+        import random as _random
+        run_kwargs = {**run_kwargs, "num_get_to_know_q": 1,
+                      "question_seed": _random.SystemRandom().randrange(2**31)}
 
     try:
         result = picon.run(**run_kwargs)
@@ -712,103 +698,6 @@ PICON_AGENT_MODELS = {
     "web_search_model": _gateway_model(os.getenv("PICON_WEB_SEARCH_MODEL", "gpt-5")),
     "evaluator_model": _gateway_model(os.getenv("PICON_EVALUATOR_MODEL", "gemini/gemini-2.5-flash")),
 }
-
-
-# ---------------------------------------------------------------------------
-# Seed question generation
-# ---------------------------------------------------------------------------
-# picon's get-to-know phase normally replays a fixed 10-question World Values
-# Survey bank. We replace it with a single question generated per run, asking
-# for one concrete fact whose answer names a place, person, institution, or
-# product. A nameable answer gives the interrogation a specific thread to pull
-# on, and dropping from 10 seed questions to 1 leaves more turns for the
-# interrogation itself.
-#
-# picon exposes no hook for this: run() hardcodes question_path=get_question_path()
-# (picon/api.py), so we rebind that name in both namespaces it can resolve
-# through. This runs inside the per-session subprocess, so the rebinding cannot
-# leak into other sessions.
-SEED_QUESTION_MODEL = _gateway_model(os.getenv("PICON_SEED_QUESTION_MODEL", "gpt-5"))
-
-_SEED_QUESTION_PROMPT = """You write a single opening question for a research interview whose goal is to build an accurate picture of the interviewee.
-
-The question asks for exactly one concrete fact about this person, and the answer should be a nameable thing: a place, a person, an institution, etc. A nameable answer gives the interviewer something specific to follow up on for the rest of the interview.
-
-Questions of the right kind:
-- Where were you born?
-- Where do you live now?
-- What is the first name of the person you communicate with most often?
-- What is the name of a restaurant or cafe you go to often?
-
-The user message gives you the topic. Stay on that topic.
-
-Write one new question in the same spirit. Do not reuse any of the examples. Keep it plain and short: one sentence, asking for one thing.
-
-Return JSON only: {"question": "...", "expected_answer": "what kind of nameable thing the answer should be"}"""
-
-# Sampled in code (not by the model): independent LLM calls collapse onto the
-# same two or three stock questions when the model picks the topic itself.
-_SEED_TOPICS = [
-    "hometown", "family", "education", "industry", "hobbies", "music",
-    "movies/TV shows", "books/podcasts/games", "friends", "dreams/goals",
-    "zodiac", "culture/contents",
-]
-
-SEED_QUESTION_RETRIES = int(os.getenv("PICON_SEED_QUESTION_RETRIES", "3"))
-
-
-def _generate_seed_question(out_dir: str) -> tuple:
-    """
-    Generate one seed question and write it as a picon question file.
-
-    Retries SEED_QUESTION_RETRIES times: a transient API error or a malformed
-    JSON reply should not silently drop the run back onto the WVS bank. Raises
-    the last error only after every attempt has failed.
-
-    Returns (path, question_text).
-    """
-    import json as _json
-    import random as _random
-    import time as _time
-    import litellm as _litellm
-
-    _litellm.drop_params = True
-    last_err = None
-    for attempt in range(1, SEED_QUESTION_RETRIES + 1):
-        topic = _random.choice(_SEED_TOPICS)
-        try:
-            res = _litellm.completion(
-                model=SEED_QUESTION_MODEL,
-                messages=[
-                    {"role": "system", "content": _SEED_QUESTION_PROMPT},
-                    {"role": "user", "content": f"Write the question. Topic: {topic}"},
-                ],
-                timeout=120,
-            )
-            raw = (res.choices[0].message.content or "").strip()
-            if raw.startswith("```"):
-                raw = raw.split("```")[1]
-                raw = raw[4:].lstrip() if raw.lower().startswith("json") else raw
-            question = _json.loads(raw)["question"].strip()
-            if not question:
-                raise ValueError("empty question")
-
-            os.makedirs(out_dir, exist_ok=True)
-            path = os.path.join(out_dir, "seed_question.json")
-            with open(path, "w") as f:
-                _json.dump([{"id": "Q_1", "question": question}], f)
-            return path, question
-        except Exception as e:
-            last_err = e
-            logger.warning(
-                "Seed-question generation attempt %d/%d failed: %s",
-                attempt, SEED_QUESTION_RETRIES, e,
-            )
-            if attempt < SEED_QUESTION_RETRIES:
-                _time.sleep(2 * attempt)
-    raise RuntimeError(
-        f"seed-question generation failed after {SEED_QUESTION_RETRIES} attempts: {last_err}"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1384,7 +1273,7 @@ async def experience_respond(req: ExperienceRespondRequest):
     # Update phase. Turn count alone cannot decide the phase: confirmation
     # questions are interleaved into the main interrogation, so the human can
     # be past picon_turns questions while picon is still mid-interrogation.
-    # - Predefined: one generated seed question on 15/30-turn runs, the original
+    # - Predefined: one random get-to-know question on 15/30-turn runs, the original
     #   10 WVS questions on 50-turn runs (they always come first, in order).
     # - Repeat (retest): picon's finalize() always prefixes the retest with
     #   "Just to clarify, " and can only start once picon's internal turn
