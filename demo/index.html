@@ -151,6 +151,9 @@ layout_js: /assets/js/demo.js
     <!-- Quick Agent form -->
     <div class="agent-form" id="agent-form-quick" style="display:none;">
       <div class="litellm-hint">
+        <strong>No API key needed for <code>openai/gpt-6.1-terra</code> or <code>openai/gpt-6-luna</code>:</strong>
+        leave the API Key field empty and we cover the cost. For any other model, enter your own API key.
+        <br><br>
         <strong>Model names follow the LiteLLM format.</strong>
         Use <code>provider/model</code> (e.g. <code>openai/gpt-4o</code>, <code>gemini/gemini-2.5-flash</code>, <code>anthropic/claude-sonnet-4-5</code>, <code>azure/&lt;deployment-name&gt;</code>).
         See the full list at
@@ -172,12 +175,16 @@ layout_js: /assets/js/demo.js
         </div>
         <div class="form-group" style="flex:1;">
           <label for="quick-agent-model">Model <span class="label-hint">(required — LiteLLM format)</span></label>
-          <input type="text" id="quick-agent-model" placeholder="e.g. openai/gpt-4o, gemini/gemini-2.5-flash, azure/my-deploy">
+          <input type="text" id="quick-agent-model" list="quick-agent-model-options" value="openai/gpt-6.1-terra" placeholder="openai/gpt-6.1-terra or openai/gpt-6-luna">
+          <datalist id="quick-agent-model-options">
+            <option value="openai/gpt-6.1-terra">
+            <option value="openai/gpt-6-luna">
+          </datalist>
         </div>
       </div>
       <div class="form-group">
-        <label for="quick-agent-api-key">API Key <span class="label-hint">(required unless using a local model via API Base URL — covers your agent's LLM inference cost only)</span></label>
-        <input type="password" id="quick-agent-api-key" placeholder="Your API key (e.g. OpenAI, Gemini, Azure)">
+        <label for="quick-agent-api-key">API Key <span class="label-hint">(optional — leave empty to run <code>openai/gpt-6.1-terra</code> or <code>openai/gpt-6-luna</code> at our cost; enter your own key to use any other model)</span></label>
+        <input type="password" id="quick-agent-api-key" placeholder="Optional: your API key (e.g. OpenAI, Gemini, Azure)">
       </div>
       <details class="advanced-fields">
         <summary>Advanced (e.g. Azure, Bedrock, Vertex AI, local models)</summary>

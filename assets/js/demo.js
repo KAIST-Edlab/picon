@@ -723,8 +723,18 @@
     if (!name) { alert('Please provide an agent name.'); return; }
     if (!model) { alert('Please provide a model name in LiteLLM format (e.g. openai/gpt-4o, gemini/gemini-2.5-flash).'); return; }
     if (!apiKey && !apiBase && !hasExtraEnv) {
-      alert('Please provide an API key, OR an API Base URL (self-hosted/local), OR provider env vars in "Advanced".');
-      return;
+      // No credentials: the server runs the agent on its own key, for these models only.
+      var serverModels = ['openai/gpt-6.1-terra', 'openai/gpt-6-luna'];
+      var m = model.toLowerCase();
+      var allowed = null;
+      for (var si = 0; si < serverModels.length; si++) {
+        if (m === serverModels[si] || 'openai/' + m === serverModels[si]) allowed = serverModels[si];
+      }
+      if (!allowed) {
+        alert('Without an API key, the model must be openai/gpt-6.1-terra or openai/gpt-6-luna. To use any other model, enter your own API key.');
+        return;
+      }
+      model = allowed;
     }
     if (!persona) { alert('Please provide a persona / system prompt.'); return; }
     if (model.toLowerCase().indexOf('azure/') === 0 && !apiBase && !extraEnv['AZURE_API_BASE']) {

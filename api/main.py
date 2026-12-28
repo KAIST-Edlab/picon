@@ -322,6 +322,48 @@ def _release_key(idx: int):
         _key_active_counts[idx] = max(0, _key_active_counts.get(idx, 1) - 1)
         logger.info("Released key pool[%d] (%d active on this key)", idx, _key_active_counts[idx])
 
+
+# ---------------------------------------------------------------------------
+# Server-paid Quick setup: the persona agent runs on our own first-party OpenAI
+# keys when the user leaves the API key empty. Only SERVER_AGENT_MODELS are
+# allowed then. These keys (OPENAI_API_KEYS) are separate from the gateway key
+# above, which only serves PICon's own agents.
+# ---------------------------------------------------------------------------
+SERVER_AGENT_MODELS = tuple(
+    m.strip() for m in os.getenv(
+        "PICON_SERVER_AGENT_MODELS", "openai/gpt-6.1-terra,openai/gpt-6-luna"
+    ).split(",") if m.strip()
+)
+_server_agent_keys: list = [k.strip() for k in os.getenv("OPENAI_API_KEYS", "").split(",") if k.strip()]
+_server_key_counts: Dict[int, int] = {i: 0 for i in range(len(_server_agent_keys))}
+
+
+def _server_agent_model(model: str) -> Optional[str]:
+    """Return the canonical SERVER_AGENT_MODELS name for `model` (with or without
+    the "openai/" prefix), or None if it is not one of them."""
+    m = (model or "").strip()
+    for allowed in SERVER_AGENT_MODELS:
+        if m.lower() in (allowed.lower(), allowed.split("/", 1)[-1].lower()):
+            return allowed
+    return None
+
+
+def _acquire_server_key() -> tuple:
+    """Least-loaded key from OPENAI_API_KEYS. Returns (index, key)."""
+    with _key_assignment_lock:
+        idx = min(_server_key_counts, key=_server_key_counts.get)
+        _server_key_counts[idx] += 1
+        logger.info("Assigned server agent key[%d] (%d active)", idx, _server_key_counts[idx])
+        return idx, _server_agent_keys[idx]
+
+
+def _release_server_key(idx: int):
+    if idx < 0:
+        return
+    with _key_assignment_lock:
+        _server_key_counts[idx] = max(0, _server_key_counts.get(idx, 1) - 1)
+        logger.info("Released server agent key[%d] (%d active)", idx, _server_key_counts[idx])
+
 # picon uses the first 10 turns for pre-screening questions;
 # the user-facing "num_turns" includes those, so subtract before calling picon.run().
 # picon's max_turns already includes the 10 predefined get-to-know questions,
@@ -1645,11 +1687,29 @@ async def agent_start(req: AgentStartRequest, request: Request):
         req.api_base = re.sub(r"/chat/completions/?$", "", req.api_base.strip()).rstrip("/") or None
     if req.mode == "external" and not req.api_base:
         raise HTTPException(status_code=400, detail="API endpoint is required for external agent mode")
+    server_paid = False
     if req.mode == "quick":
         if not req.model:
             raise HTTPException(status_code=400, detail="Model name is required for quick agent mode")
         if not req.persona:
             raise HTTPException(status_code=400, detail="Persona / system prompt is required for quick agent mode")
+        if not req.api_key and not req.api_base and not req.extra_env:
+            # No credentials at all: run the persona on our own OpenAI keys, but
+            # only for SERVER_AGENT_MODELS.
+            server_model = _server_agent_model(req.model)
+            if not server_model:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Without an API key, the model must be one of: {', '.join(SERVER_AGENT_MODELS)}. "
+                        "To use any other model, enter your own API key."
+                    ),
+                )
+            if not _server_agent_keys:
+                raise HTTPException(status_code=503, detail="Server-provided models are not available right now. Please enter your own API key.")
+            req.model = server_model
+            server_paid = True
+    if req.mode == "quick" and not server_paid:
         # Prevent agent-inference leeching: without at least some form of
         # user-provided credentials, litellm would silently fall back to the
         # server's env (e.g. OPENAI_API_KEY), running the user's agent on our
@@ -1699,6 +1759,7 @@ async def agent_start(req: AgentStartRequest, request: Request):
         "error": None,
         "client_ip": ip,
         "started_at": time.time(),
+        "server_paid": server_paid,
     }
     agent_jobs[job_id] = job
 
@@ -1873,6 +1934,7 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
 
     # Everything below must release sem (and key once acquired) on any exit path.
     key_idx = -1
+    server_key_idx = -1
     proc = None
     manual_queue = None
     try:
@@ -1904,7 +1966,13 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
             )
         else:
             agent_api_base = req.api_base or None
-            if (
+            agent_api_key = req.api_key or None
+            if job.get("server_paid"):
+                # Persona runs on our own first-party OpenAI keys (see SERVER_AGENT_MODELS).
+                # Pin the base: the subprocess env points OPENAI_API_BASE at the gateway.
+                server_key_idx, agent_api_key = _acquire_server_key()
+                agent_api_base = _OPENAI_FIRST_PARTY_BASE
+            elif (
                 USE_LETSUR and req.api_key and not agent_api_base
                 and (req.model or "").startswith("openai/")
             ):
@@ -1916,7 +1984,7 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
                 name=req.name,
                 model=req.model or "openai/custom",
                 api_base=agent_api_base,
-                api_key=req.api_key or None,
+                api_key=agent_api_key,
                 num_turns=picon_turns,
                 num_sessions=req.num_sessions,
                 do_eval=True,
@@ -2065,6 +2133,7 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
             job.pop("manual_queue", None)
             manual_queue.close()
         _release_key(key_idx)
+        _release_server_key(server_key_idx)
         sem.release()
         logger.info("Job %s released slot + key pool[%d] (slots: %d/%d used)", job_id,
                      key_idx, MAX_CONCURRENT_JOBS - sem._value, MAX_CONCURRENT_JOBS)
@@ -2090,6 +2159,7 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
                 "session_id": job_id,
                 "name": req.name,
                 "mode": req.mode,
+                "server_paid": bool(job.get("server_paid")),
                 "model": req.model,
                 "api_base": api_base,
                 "persona": req.persona if req.mode == "quick" else None,
@@ -2105,7 +2175,7 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
                 "eval_scores": getattr(picon_result, "eval_scores", None),
                 "summary": getattr(picon_result, "summary", None),
                 "raw_results": getattr(picon_result, "raw_results", None),
-            }, secrets=(req.api_key or "",))
+            }, secrets=(req.api_key or "", *_server_agent_keys))
         except Exception:
             logger.exception("Demo archive failed for agent job %s", job_id)
 
