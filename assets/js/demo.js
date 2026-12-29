@@ -724,14 +724,14 @@
     if (!model) { alert('Please provide a model name in LiteLLM format (e.g. openai/gpt-4o, gemini/gemini-2.5-flash).'); return; }
     if (!apiKey && !apiBase && !hasExtraEnv) {
       // No credentials: the server runs the agent on its own key, for these models only.
-      var serverModels = ['openai/gpt-6.1-terra', 'openai/gpt-6-luna'];
+      var serverModels = ['openai/gpt-6.1-terra', 'openai/gpt-6-luna', 'openai/gpt-6.2-sol'];
       var m = model.toLowerCase();
       var allowed = null;
       for (var si = 0; si < serverModels.length; si++) {
         if (m === serverModels[si] || 'openai/' + m === serverModels[si]) allowed = serverModels[si];
       }
       if (!allowed) {
-        alert('Without an API key, the model must be openai/gpt-6.1-terra or openai/gpt-6-luna. To use any other model, enter your own API key.');
+        alert('Without an API key, the model must be openai/gpt-6-luna, openai/gpt-6.1-terra, or openai/gpt-6.2-sol. To use any other model, enter your own API key.');
         return;
       }
       model = allowed;

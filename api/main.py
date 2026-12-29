@@ -331,7 +331,7 @@ def _release_key(idx: int):
 # ---------------------------------------------------------------------------
 SERVER_AGENT_MODELS = tuple(
     m.strip() for m in os.getenv(
-        "PICON_SERVER_AGENT_MODELS", "openai/gpt-6.1-terra,openai/gpt-6-luna"
+        "PICON_SERVER_AGENT_MODELS", "openai/gpt-6.1-terra,openai/gpt-6-luna,openai/gpt-6.2-sol"
     ).split(",") if m.strip()
 )
 _server_agent_keys: list = [k.strip() for k in os.getenv("OPENAI_API_KEYS", "").split(",") if k.strip()]
@@ -612,6 +612,27 @@ def _picon_worker(result_queue: multiprocessing.Queue, run_kwargs: dict, openai_
 
         _Env.reset = _manual_reset
         _Env.finalize = _manual_finalize
+
+    # picon's AI check raises before the env logs "[RESPONSE] ...", so the answer
+    # that tripped it never reached the UI and runs just ended with "AI detected".
+    # Log it in the same format first so the user sees it, then re-raise.
+    try:
+        from picon.env.interviewee_simulator.base_interviewee_simulator import (
+            BaseIntervieweeSimulator as _BIS,
+        )
+        _orig_ai_check = _BIS._ai_check
+
+        def _ai_check_show_answer(self, message, response):
+            try:
+                return _orig_ai_check(self, message, response)
+            except ValueError as e:
+                if str(e) == "AI Detected":
+                    logging.info("[RESPONSE] %s: %s", self.name or "Interviewee", response)
+                raise
+
+        _BIS._ai_check = _ai_check_show_answer
+    except Exception as e:  # never block a run over a display tweak
+        logging.warning("Could not patch AI check display: %s", e)
 
     # 15- and 30-turn runs open with ONE get-to-know question drawn at random from
     # picon's bundled 10-question WVS bank; 50-turn runs keep the original
