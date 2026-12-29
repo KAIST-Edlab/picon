@@ -1589,13 +1589,16 @@ async def _run_experience_session(
                 await asyncio.to_thread(_archive_study_session, session_id, session)
             except Exception:
                 logger.exception("Study archive failed for %s", session_id)
-        elif session.get("status") == "complete":
-            # Plain Experience page: keep successful runs only.
+        else:
+            # Plain Experience page: every exit path; non-complete runs go to failed/.
             result = session.get("picon_result")
+            exp_ok = session.get("status") == "complete"
             try:
                 await asyncio.to_thread(_archive_demo_run, "experience", session_id,
                                         session.get("name"), session.get("started_at"), {
                     "session_id": session_id,
+                    "status": session.get("status"),
+                    "error": session.get("error"),
                     "name": session.get("name"),
                     "num_turns_requested": session.get("num_turns_requested"),
                     "picon_turns": session.get("picon_turns"),
@@ -1608,7 +1611,7 @@ async def _run_experience_session(
                     "eval_scores": getattr(result, "eval_scores", None),
                     "summary": getattr(result, "summary", None),
                     "raw_results": getattr(result, "raw_results", None),
-                })
+                }, failed=not exp_ok)
             except Exception:
                 logger.exception("Demo archive failed for experience %s", session_id)
 
@@ -1660,8 +1663,10 @@ def _archive_study_session(session_id: str, session: dict) -> Optional[str]:
 
 
 def _archive_demo_run(kind: str, run_id: str, name: Optional[str], started_at: Optional[float],
-                      record: dict, secrets: tuple = ()) -> Optional[str]:
-    """Write one successful demo run to DEMO_ARCHIVE_DIR/{kind}/{YYYYmmdd}/.
+                      record: dict, secrets: tuple = (), failed: bool = False) -> Optional[str]:
+    """Write one demo run to DEMO_ARCHIVE_DIR/{kind}/{YYYYmmdd}/ (complete runs)
+    or DEMO_ARCHIVE_DIR/{kind}/{YYYYmmdd}/failed/ (AI detected, error, timeout,
+    cancelled, abandoned).
 
     kind is "experience" or "agent_test". Any string in `secrets` (the user's
     own API key) is masked wherever it appears in the serialized record.
@@ -1671,7 +1676,7 @@ def _archive_demo_run(kind: str, run_id: str, name: Optional[str], started_at: O
     t = datetime.datetime.fromtimestamp(started_at or time.time(), _KST)
     # \w keeps Korean names readable (the study archive's ASCII-only rule turns them into "anon").
     safe_name = re.sub(r"[^\w-]+", "_", (name or "anon")).strip("_")[:40] or "anon"
-    out_dir = os.path.join(DEMO_ARCHIVE_DIR, kind, t.strftime("%Y%m%d"))
+    out_dir = os.path.join(DEMO_ARCHIVE_DIR, kind, t.strftime("%Y%m%d"), *(["failed"] if failed else []))
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{t.strftime('%Y%m%d_%H%M%S')}_{safe_name}_{run_id}.json")
     text = json.dumps(record, ensure_ascii=False, indent=2, default=str)
@@ -2119,6 +2124,7 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
                     job["status"] = "failed"
                     job["is_complete"] = True
                     job["error"] = "Evaluation failed" + (" (AI detected)" if result.ai_detected else "")
+                    job["_picon_result"] = result  # summary for the failed/ archive
                 # Stop draining once we've recorded the outcome — see experience_session
                 # for why a hung subprocess past the deadline could otherwise overwrite it.
                 break
@@ -2171,13 +2177,20 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
     })
 
     picon_result = job.pop("_picon_result", None)
-    if job["status"] == "complete" and picon_result is not None:
-        # Successful Agent Test runs only. Never store the user's key or extra_env.
+    agent_ok = job["status"] == "complete" and picon_result is not None
+    if True:
+        # Every exit path; non-complete runs go to failed/. Never store the
+        # user's key or extra_env. Failed runs have no picon transcript, so keep
+        # the conversation lines the UI showed (questions, answers) from the logs.
+        _conv_re = re.compile(r"\[(ACTION\] Questioner|RESPONSE|CONFIRMATION QUESTION|REPEAT QUESTION|QUESTION)\]")
+        _logs = job.get("logs") or []
         api_base = (req.api_base or "").split("?", 1)[0] or None
         try:
             await asyncio.to_thread(_archive_demo_run, "agent_test", job_id, req.name,
                                     job.get("started_at"), {
                 "session_id": job_id,
+                "status": job["status"],
+                "error": job.get("error"),
                 "name": req.name,
                 "mode": req.mode,
                 "server_paid": bool(job.get("server_paid")),
@@ -2196,7 +2209,9 @@ async def _run_agent_evaluation(job_id: str, req: AgentStartRequest):
                 "eval_scores": getattr(picon_result, "eval_scores", None),
                 "summary": getattr(picon_result, "summary", None),
                 "raw_results": getattr(picon_result, "raw_results", None),
-            }, secrets=(req.api_key or "", *_server_agent_keys))
+                "conversation_log": [l for l in _logs if _conv_re.search(l)],
+                "log_tail": None if agent_ok else _logs[-300:],
+            }, secrets=(req.api_key or "", *_server_agent_keys), failed=not agent_ok)
         except Exception:
             logger.exception("Demo archive failed for agent job %s", job_id)
 
